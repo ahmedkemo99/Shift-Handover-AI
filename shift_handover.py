@@ -11,10 +11,13 @@ Metrics therefore measure how well the models learn the simulation, not real
 company performance. Retrain on real roster/attendance records before any
 operational use, and never use these scores to judge a real employee.
 
-Upgrade notes (2026-12-31): 30,000 generated shifts instead of 5,000,
-class-imbalance handling via (sqrt-)balanced sample weights, regularized
-models only, model selection on a validation split by macro-F1, final refit
-on train+validation, and a single evaluation on a held-out test split.
+Upgrade notes: 30,000 generated shifts, tuned gradient-boosting / MLP /
+stacking candidates compared by 5-fold CV + validation under balance floors
+(balanced accuracy, minority recall, macro-F1), and the shipped classifier
+is a soft-voting ensemble of tuned XGBoost (interaction features) and
+regularized logistic regression, with a decision threshold chosen on
+validation only. Final refit on train+validation, single held-out test
+evaluation, plus a 50,000-shift independent audit from the same generator.
 Models are exported as plain JSON (no pickle/joblib).
 """
 from __future__ import annotations
@@ -132,6 +135,29 @@ def engineer(df: pd.DataFrame) -> pd.DataFrame:
     out["prev_evac_clip30"] = out["previous_shift_evacuation_delay_min"].clip(0, 30)
     out["thin_staff_peak"] = (
         (out["planned_staff_count"] <= 2) & (out["event_peak"] == 1)).astype(float)
+    # interaction / derived features (v3, for the XGBoost ensemble member)
+    out["exp_x_sup"] = out["employee_experience_months"] * out["supervisor_assigned"]
+    out["late_x_night"] = out["employee_avg_lateness_min_30d"] * out["shift_type"]
+    out["late_rate_x_peak"] = out["employee_late_rate_30d"] * out["event_peak"]
+    out["staff_sq"] = out["planned_staff_count"] ** 2
+    out["complexity_sq"] = out["site_complexity"] ** 2
+    out["exp_clip60"] = out["employee_experience_months"].clip(0, 60)
+    out["avg_late_sq"] = out["avg_late_clip30"] ** 2 / 100.0
+    out["prev_evac_log"] = np.log1p(out["previous_shift_evacuation_delay_min"])
+    out["dow_sin"] = np.sin(2 * np.pi * out["day_of_week"] / 7.0)
+    out["dow_cos"] = np.cos(2 * np.pi * out["day_of_week"] / 7.0)
+    out["sup_x_staff"] = out["supervisor_assigned"] * out["planned_staff_count"]
+    out["peak_x_staff"] = out["event_peak"] * out["planned_staff_count"]
+    out["night_x_complexity"] = out["shift_type"] * out["site_complexity"]
+    out["exp_x_complexity"] = out["experience_log"] * out["site_complexity"]
+    out["pressure_x_peak"] = out["lateness_pressure"] * out["event_peak"]
+    out["expected_late_proxy"] = (
+        0.55 * out["employee_avg_lateness_min_30d"]
+        + 9.0 * out["employee_late_rate_30d"] + 1.6 * out["shift_type"]
+        + 0.7 * (out["site_complexity"] - 1)
+        + 0.05 * out["previous_shift_evacuation_delay_min"]
+        + 2.2 * out["event_peak"] - 0.035 * out["employee_experience_months"]
+        - 0.45 * out["planned_staff_count"] - 1.1 * out["supervisor_assigned"])
     return out
 
 
@@ -175,7 +201,7 @@ class ShiftHandoverModel:
         self.spec = json.loads((model_dir / "model.json").read_text())
         self.feature_names = self.spec["feature_names"]
         self._xgb_clf = self._xgb_reg = None
-        if self.spec["classifier"]["type"] == "xgboost":
+        if self.spec["classifier"]["type"] in ("xgboost", "xgboost_logistic_blend"):
             from xgboost import XGBClassifier
             self._xgb_clf = XGBClassifier()
             self._xgb_clf.load_model(str(model_dir / self.spec["classifier"]["file"]))
@@ -216,11 +242,21 @@ class ShiftHandoverModel:
             return _sigmoid((h @ np.array(last["weights"]) + np.array(last["bias"])).ravel())
         if spec["type"] == "xgboost":
             return self._xgb_clf.predict_proba(X)[:, 1]
+        if spec["type"] == "xgboost_logistic_blend":
+            idx = [self.feature_names.index(c) for c in spec["logistic_feature_names"]]
+            p_lr = _sigmoid(self._linear(spec["logistic"], X[:, idx]))
+            p_xgb = self._xgb_clf.predict_proba(X)[:, 1]
+            w = float(spec["xgboost_weight"])
+            return w * p_xgb + (1.0 - w) * p_lr
         raise ValueError(f"Unknown classifier type: {spec['type']}")
 
     def _lateness(self, X: np.ndarray) -> np.ndarray:
         spec = self.spec["regressor"]
         if spec["type"] == "linear":
+            if "feature_names" in spec:
+                idx = [self.feature_names.index(c)
+                       for c in spec["feature_names"]]
+                X = X[:, idx]
             return np.maximum(0.0, self._linear(spec, X))
         if spec["type"] == "xgboost":
             return np.maximum(0.0, self._xgb_reg.predict(X))

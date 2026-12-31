@@ -1,13 +1,13 @@
-shift_id,site,shift_type,day_of_week,site_complexity,employee_experience_months,employee_avg_lateness_min_30d,employee_late_rate_30d,previous_shift_evacuation_delay_min,planned_staff_count,event_peak,supervisor_assigned
-S-101,Hall A,0,0,2,48,1.5,0.03,4,6,0,1
-S-102,Hall A,0,1,3,24,3.0,0.08,8,5,0,1
-S-103,Hall B,1,4,4,8,11.0,0.35,22,2,1,0
-S-104,Hall B,0,2,3,36,2.0,0.05,6,5,0,1
-S-105,Hall C,1,5,5,5,13.0,0.42,28,2,1,0
-S-106,Hall A,1,3,3,18,5.5,0.15,12,4,0,1
-S-107,Hall A,1,4,4,12,8.0,0.25,16,3,1,0
-S-108,Hall B,0,6,2,60,1.0,0.02,3,7,0,1
-S-109,Hall C,1,5,5,6,12.5,0.40,30,2,1,0
-S-110,Hall B,0,1,4,30,4.0,0.10,10,4,0,1
-S-111,Hall B,1,4,4,10,9.0,0.30,18,3,1,0
-S-112,Hall A,0,2,1,42,2.5,0.06,5,6,0,1
+shift_id,site,shift_type,day_of_week,site_complexity,employee_experience_months,employee_avg_lateness_min_30d,employee_late_rate_30d,previous_shift_evacuation_delay_min,planned_staff_count,event_peak,supervisor_assigned,team_avg_experience_months,team_late_rate_30d,team_handover_complete_rate_30d,required_staff_count,overtime_hours_7d,consecutive_shifts_worked,open_equipment_faults,pending_tasks_count,handover_overlap_minutes,checklist_prepared,employee_certified,commute_distance_km,expected_traffic_delay_min,weather_severity,handover_notes
+S01,Hall A,1,4,3,16,5.0,0.18,12,4,1,1,28,0.16,0.7,5,8,2,1,3,20,1,0,16,7,1,"One equipment fault open, technician informed. Some pending tasks for the next shift. Checklist ready and prepared."
+S02,Hall B,1,4,4,12,7.0,0.24,16,4,1,1,22,0.2,0.68,5,12,3,2,5,14,1,0,20,10,1,"One equipment fault open, technician informed. Some pending tasks for the next shift. Short staffed tonight, cover unconfirmed. Checklist ready and prepared."
+S03,Hall A,0,0,3,32,4.0,0.1,8,5,0,1,44,0.1,0.82,5,6,2,1,3,22,1,1,12,6,0,"One equipment fault open, technician informed. Some pending tasks for the next shift. Checklist ready and prepared."
+S04,Hall C,1,5,3,18,6.0,0.18,12,4,0,1,30,0.12,0.8,4,10,3,1,4,20,1,0,15,8,1,"One equipment fault open, technician informed. Some pending tasks for the next shift. Checklist ready and prepared."
+S05,Hall B,0,2,3,24,4.5,0.12,9,5,0,1,38,0.11,0.8,5,7,2,1,3,24,1,0,13,7,0,"One equipment fault open, technician informed. Some pending tasks for the next shift. Checklist ready and prepared."
+S06,Hall C,1,3,3,16,6.0,0.2,12,4,1,1,26,0.17,0.72,5,10,3,1,4,16,1,0,16,8,1,"One equipment fault open, technician informed. Some pending tasks for the next shift. Checklist ready and prepared."
+S07,Hall A,0,1,3,28,4.0,0.1,8,5,0,1,42,0.09,0.85,5,6,2,1,3,24,1,0,12,6,0,"One equipment fault open, technician informed. Task list complete. Checklist ready and prepared."
+S08,Hall B,1,6,3,15,7.0,0.22,15,4,0,0,26,0.18,0.7,5,14,4,2,5,12,1,0,18,10,1,"One equipment fault open. Some pending tasks. Short staffed tonight, cover unconfirmed. Checklist ready and prepared."
+S09,Hall C,0,3,5,20,5.0,0.14,10,7,1,1,38,0.1,0.84,7,8,2,2,6,25,1,1,12,9,1,"One equipment fault open, technician informed. Some pending tasks for the next shift. Checklist ready and prepared."
+S10,Hall A,1,2,4,14,6.0,0.22,14,4,1,0,24,0.18,0.7,5,14,4,2,6,12,0,0,18,9,1,"One equipment fault open. Some pending tasks, urgent follow-up needed. Short staffed tonight. Checklist not prepared yet."
+S11,Hall B,0,4,3,26,4.0,0.11,7,5,0,1,40,0.1,0.81,5,6,2,1,2,26,1,1,11,5,0,All systems normal and stable. Some pending tasks for the next shift. Checklist ready and prepared.
+S12,Hall C,1,0,3,22,6.5,0.2,14,4,0,1,34,0.15,0.74,4,12,3,2,4,18,1,0,16,11,1,One equipment fault open. Some pending tasks for the next shift. Checklist ready and prepared. Team is tired after a long week.

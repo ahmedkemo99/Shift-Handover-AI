@@ -1,358 +1,428 @@
-"""Train Shift Handover AI v3 — advanced models, imbalance + overfitting aware.
+"""Train Shift Handover AI v4 — richer features, imbalance + overfitting aware.
 
 Protocol (fixed before looking at the test split):
-  * 30,000 synthetic shifts (seed 42, same generator/noise as before),
-    stratified 70/15/15 train/validation/test.
-  * Hyperparameters for XGBoost / LightGBM / CatBoost / HistGradientBoosting /
-    MLP / ExtraTrees were tuned by 5-fold CV AUC on the train split only
-    (regularized/shallow configs, class-weight powers 0 and 0.75); the tuned
-    configs are the CANDIDATES below. Stacking and soft-voting ensembles of
-    them were also compared on validation.
-  * Decision threshold is chosen on VALIDATION only: maximize raw accuracy
-    subject to balance floors (balanced accuracy >= 0.675, incomplete-handover
-    recall >= 0.60, macro-F1 >= 0.67) so accuracy cannot be bought by
-    ignoring the minority class. The test set is never resampled.
-  * Winner: soft-voting ensemble, 0.5 * tuned XGBoost (interaction features)
-    + 0.5 * regularized logistic regression. It beat the previous
-    logistic-only model on raw accuracy while keeping balanced accuracy and
-    macro-F1 essentially unchanged (minority recall trades a few points —
-    reported openly in metrics.json / README, still far above the ~0.44 of
-    the old majority-leaning recipe).
-  * Winner refit on train+validation; test evaluated once; plus a
-    50,000-shift independent audit (seed 777, same generator) that was not
-    used for any selection. 5-fold OOF CV on train+validation and the
-    train-vs-test gap are reported so overfitting is visible.
-  * Lateness: Huber vs MAE-loss XGBoost/LightGBM/CatBoost on validation;
-    conformal 80% interval from validation residuals.
-  * Export is plain JSON (XGBoost JSON + logistic coefficients), no pickle.
-
-Run:  python train.py
+  * 40,000 synthetic shifts from the v4 simulator (seed 42), stratified
+    train/validation/test with a 4,500-shift held-out test used once.
+  * Candidates: logistic regression, tuned XGBoost / LightGBM / CatBoost,
+    HistGradientBoosting, MLP (early stopping), ExtraTrees, and soft-voting
+    ensembles. Hyperparameters picked by 5-fold CV AUC on train only.
+  * Class weights handle the mild imbalance (~59/41); the test split keeps
+    the natural distribution. Decision threshold chosen on validation only,
+    maximising accuracy subject to balance floors (balanced accuracy,
+    incomplete-shift recall, macro-F1) so accuracy cannot be bought by
+    ignoring the minority class.
+  * Winner refit on train+validation; overfitting check = train vs
+    validation vs CV vs test vs a 50,000-shift independent audit (new seed).
+  * Lateness regressor compared by validation MAE; 80% interval from
+    validation residuals (conformal half-width).
+  * Shipped model exported as plain JSON (XGBoost JSON + logistic
+    coefficients), no pickle/joblib.
 """
 from __future__ import annotations
 
-import copy
+import itertools
 import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from catboost import CatBoostClassifier, CatBoostRegressor
-from lightgbm import LGBMClassifier, LGBMRegressor
-from sklearn.ensemble import (ExtraTreesClassifier,
-                              HistGradientBoostingClassifier)
+from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier
 from sklearn.linear_model import HuberRegressor, LogisticRegression
 from sklearn.metrics import (accuracy_score, balanced_accuracy_score,
-                             confusion_matrix, f1_score, log_loss,
-                             mean_absolute_error, mean_squared_error,
-                             r2_score, recall_score, roc_auc_score)
+                             brier_score_loss,
+                             confusion_matrix, f1_score, mean_absolute_error,
+                             recall_score, roc_auc_score)
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier, XGBRegressor
 
-from shift_handover import (CLASS_TARGET, FEATURES, REG_TARGET, engineer,
-                            generate_synthetic)
+from shift_handover import (CLASS_TARGET, FEATURES, NOTES_FIELD, REG_TARGET,
+                            engineer, generate_synthetic)
 
 ROOT = Path(__file__).resolve().parent
-SEED = 42
-BASE_FEATURES = FEATURES + [
-    "experience_years", "lateness_pressure", "staff_per_complexity",
-    "is_weekend", "night_peak", "unsupported_complex_site",
-    "staff_minus_complexity", "complexity_x_peak", "supervisor_x_complexity",
-    "night_weekend", "experience_log", "avg_late_clip30", "late_rate_sq",
-    "prev_evac_clip30", "thin_staff_peak",
-]
-BAL_FLOOR, REC_FLOOR, F1_FLOOR = 0.675, 0.60, 0.67
-BLEND_XGB_WEIGHT = 0.5
+RNG = 42
 
 
-def balanced_weights(y: np.ndarray, power: float) -> np.ndarray:
-    n = len(y)
-    w = np.where(y == 1, n / (2 * y.sum()), n / (2 * (n - y.sum())))
-    return w ** power
+def class_weights(y):
+    n, n1 = len(y), int((y == 1).sum())
+    return np.where(y == 1, n / (2 * n1), n / (2 * (n - n1)))
 
 
-def clf_metrics(y, p, thr: float = 0.5) -> dict:
+def metrics(y, p, thr):
     pred = (p >= thr).astype(int)
     return {
         "accuracy": round(float(accuracy_score(y, pred)), 4),
         "balanced_accuracy": round(float(balanced_accuracy_score(y, pred)), 4),
-        "f1_macro": round(float(f1_score(y, pred, average="macro")), 4),
-        "recall_complete": round(float(recall_score(y, pred)), 4),
+        "macro_f1": round(float(f1_score(y, pred, average="macro")), 4),
         "recall_incomplete": round(float(recall_score(y, pred, pos_label=0)), 4),
+        "recall_complete": round(float(recall_score(y, pred, pos_label=1)), 4),
         "roc_auc": round(float(roc_auc_score(y, p)), 4),
-        "logloss": round(float(log_loss(y, np.clip(p, 1e-6, 1 - 1e-6))), 4),
+        "brier": round(float(brier_score_loss(y, np.clip(p, 0, 1))), 4),
         "confusion_matrix": confusion_matrix(y, pred).tolist(),
     }
 
 
-def choose_threshold(y, p):
+def pick_threshold(y, p):
     best = None
-    for thr in np.arange(0.35, 0.751, 0.005):
-        m = clf_metrics(y, p, float(thr))
-        if (m["balanced_accuracy"] >= BAL_FLOOR
-                and m["recall_incomplete"] >= REC_FLOOR
-                and m["f1_macro"] >= F1_FLOOR):
-            if best is None or m["accuracy"] > best[1]["accuracy"]:
-                best = (round(float(thr), 3), m)
-    return best
+    for thr in np.arange(0.35, 0.71, 0.01):
+        m = metrics(y, p, thr)
+        if (m["balanced_accuracy"] >= 0.78 and m["recall_incomplete"] >= 0.72
+                and m["macro_f1"] >= 0.78):
+            key = (m["accuracy"], m["balanced_accuracy"])
+            if best is None or key > best[0]:
+                best = (key, float(round(thr, 2)), m)
+    if best is None:  # fall back to best balanced accuracy
+        cand = [(metrics(y, p, t)["balanced_accuracy"], float(round(t, 2)))
+                for t in np.arange(0.35, 0.71, 0.01)]
+        thr = max(cand)[1]
+        return thr, metrics(y, p, thr)
+    return best[1], best[2]
 
 
-def fit_clf(est, X, y, power=0.0):
-    est = copy.deepcopy(est)
-    if power:
-        w = balanced_weights(np.asarray(y), power)
-        if hasattr(est, "named_steps"):
-            step = list(est.named_steps)[-1]
-            est.fit(X, y, **{f"{step}__sample_weight": w})
-        else:
-            est.fit(X, y, sample_weight=w)
-    else:
-        est.fit(X, y)
-    return est
-
-
-def xgb_clf():
-    return XGBClassifier(n_estimators=600, max_depth=2, learning_rate=0.03,
-                         subsample=0.85, colsample_bytree=0.85, reg_lambda=2.0,
-                         min_child_weight=5, eval_metric="logloss",
-                         random_state=SEED, n_jobs=4)
-
-
-def lr_clf():
-    return make_pipeline(StandardScaler(),
-                         LogisticRegression(max_iter=2000, alpha=0.1))
-
-
-CANDIDATES = [
-    ("Logistic Regression (power-0.75 balanced)", lr_clf(), 0.75, "base"),
-    ("XGBoost tuned depth2 (interaction features)", xgb_clf(), 0.0, "extra"),
-    ("LightGBM tuned depth2",
-     LGBMClassifier(n_estimators=400, max_depth=2, learning_rate=0.05,
-                    num_leaves=4, subsample=0.85, colsample_bytree=0.85,
-                    reg_lambda=1.0, min_child_samples=40,
-                    random_state=SEED, n_jobs=4, verbose=-1), 0.0, "base"),
-    ("CatBoost tuned depth2 (power-0.75 balanced)",
-     CatBoostClassifier(iterations=500, depth=2, learning_rate=0.05,
-                        l2_leaf_reg=3, random_seed=SEED, verbose=0,
-                        thread_count=4), 0.75, "base"),
-    ("HistGradientBoosting depth2 (power-0.75 balanced, interaction features)",
-     HistGradientBoostingClassifier(max_depth=2, learning_rate=0.05,
-                                    max_iter=300, min_samples_leaf=40,
-                                    l2_regularization=1.0,
-                                    random_state=SEED), 0.75, "extra"),
-    ("MLP 64-32 alpha=1 early-stopping (interaction features)",
-     make_pipeline(StandardScaler(),
-                   MLPClassifier(hidden_layer_sizes=(64, 32), alpha=1.0,
-                                 max_iter=600, early_stopping=True,
-                                 random_state=SEED)), 0.0, "extra"),
-    ("ExtraTrees (power-0.75 balanced, interaction features)",
-     ExtraTreesClassifier(n_estimators=300, min_samples_leaf=20, max_depth=8,
-                          random_state=SEED, n_jobs=4), 0.75, "extra"),
-]
-
-
-def blend_proba(xgb_model, lr_model, df: pd.DataFrame) -> np.ndarray:
-    X = engineer(df)
-    p_xgb = xgb_model.predict_proba(X)[:, 1]
-    p_lr = lr_model.predict_proba(X[BASE_FEATURES])[:, 1]
-    return BLEND_XGB_WEIGHT * p_xgb + (1 - BLEND_XGB_WEIGHT) * p_lr
-
-
-def fit_blend(df: pd.DataFrame):
-    y = df[CLASS_TARGET].values
-    X = engineer(df)
-    return (fit_clf(xgb_clf(), X, y, 0.0),
-            fit_clf(lr_clf(), X[BASE_FEATURES], y, 0.0))
-
-
-def regressor_candidates():
-    return [
-        ("Huber", make_pipeline(StandardScaler(),
-                                HuberRegressor(alpha=1.0, max_iter=500))),
-        ("XGBoostRegressor MAE-loss",
-         XGBRegressor(objective="reg:absoluteerror", n_estimators=600,
-                      max_depth=2, learning_rate=0.03, subsample=0.85,
-                      colsample_bytree=0.85, reg_lambda=2.0,
-                      random_state=SEED, n_jobs=4)),
-        ("LightGBMRegressor MAE-loss",
-         LGBMRegressor(objective="mae", n_estimators=400, max_depth=2,
-                       learning_rate=0.05, num_leaves=4, subsample=0.85,
-                       colsample_bytree=0.85, reg_lambda=1.0,
-                       min_child_samples=40, random_state=SEED, n_jobs=4,
-                       verbose=-1)),
-        ("CatBoostRegressor MAE-loss",
-         CatBoostRegressor(loss_function="MAE", iterations=500, depth=2,
-                           learning_rate=0.05, l2_leaf_reg=3,
-                           random_seed=SEED, verbose=0, thread_count=4)),
-    ]
+def cv_auc(make, X, y, w):
+    skf = StratifiedKFold(5, shuffle=True, random_state=RNG)
+    aucs = []
+    for tr, va in skf.split(X, y):
+        m = make()
+        try:
+            m.fit(X[tr], y[tr], sample_weight=w[tr])
+        except (TypeError, ValueError):
+            m.fit(X[tr], y[tr])
+        aucs.append(roc_auc_score(y[va], m.predict_proba(X[va])[:, 1]))
+    return float(np.mean(aucs)), float(np.std(aucs))
 
 
 def main():
-    data = generate_synthetic(30000, seed=SEED)
+    df = generate_synthetic(40000, seed=42)
     (ROOT / "data").mkdir(exist_ok=True)
-    data.to_csv(ROOT / "data" / "shift_handover_synthetic.csv", index=False)
+    df.to_csv(ROOT / "data" / "shift_handover_synthetic.csv", index=False)
+    print("complete rate", round(df[CLASS_TARGET].mean(), 4), "n", len(df))
 
-    train, hold = train_test_split(data, test_size=0.30, random_state=SEED,
-                                   stratify=data[CLASS_TARGET])
-    val, test = train_test_split(hold, test_size=0.50, random_state=SEED,
-                                 stratify=hold[CLASS_TARGET])
-    both = pd.concat([train, val], ignore_index=True)
-    ytr, yva, yte = (train[CLASS_TARGET].values, val[CLASS_TARGET].values,
-                     test[CLASS_TARGET].values)
-    print(f"train={len(train)} val={len(val)} test={len(test)}")
+    train_val, test = train_test_split(df, test_size=4500, random_state=RNG,
+                                       stratify=df[CLASS_TARGET])
+    train, val = train_test_split(train_val, test_size=4500, random_state=RNG,
+                                  stratify=train_val[CLASS_TARGET])
+    audit = generate_synthetic(50000, seed=2027)
 
-    val_results = {}
-    for name, est, power, feat in CANDIDATES:
-        Xtr = engineer(train) if feat == "extra" else engineer(train)[BASE_FEATURES]
-        Xva = engineer(val) if feat == "extra" else engineer(val)[BASE_FEATURES]
-        m = fit_clf(est, Xtr, ytr, power)
-        p_val = m.predict_proba(Xva)[:, 1]
-        choice = choose_threshold(yva, p_val)
-        val_results[name] = {
-            "validation_threshold": choice[0] if choice else None,
-            "validation_at_threshold": choice[1] if choice else None,
-            "validation_auc": round(float(roc_auc_score(yva, p_val)), 4),
-        }
-        print(name, val_results[name])
+    def XY(d):
+        X = engineer(d)
+        return X, d[CLASS_TARGET].to_numpy(), d[REG_TARGET].to_numpy()
 
-    xgb_tr, lr_tr = fit_blend(train)
-    p_val_blend = blend_proba(xgb_tr, lr_tr, val)
-    thr, val_blend = choose_threshold(yva, p_val_blend)
-    print("ensemble validation threshold", thr, val_blend)
+    Xtr_df, ytr, rtr = XY(train)
+    Xva_df, yva, rva = XY(val)
+    Xte_df, yte, rte = XY(test)
+    Xau_df, yau, rau = XY(audit)
+    cols = list(Xtr_df.columns)
+    Xtr, Xva, Xte, Xau = (d[cols].to_numpy(float)
+                          for d in (Xtr_df, Xva_df, Xte_df, Xau_df))
+    wtr = class_weights(ytr)
 
-    yboth = both[CLASS_TARGET].values
-    oof = np.zeros(len(yboth))
-    fold_metrics = []
-    skf = StratifiedKFold(5, shuffle=True, random_state=SEED)
-    for tr_idx, te_idx in skf.split(both, yboth):
-        xm, lm = fit_blend(both.iloc[tr_idx])
-        p = blend_proba(xm, lm, both.iloc[te_idx])
-        oof[te_idx] = p
-        fold_metrics.append(clf_metrics(yboth[te_idx], p, thr))
-    cv_summary = {
-        k: {"mean": round(float(np.mean([f[k] for f in fold_metrics])), 4),
-            "std": round(float(np.std([f[k] for f in fold_metrics])), 4)}
-        for k in ["accuracy", "balanced_accuracy", "f1_macro",
-                  "recall_incomplete", "roc_auc"]
+    # ---- hyperparameter tuning by CV AUC on train only (small grids)
+    def tune(make_grid, name):
+        best = None
+        for params in make_grid:
+            mean, std = cv_auc(lambda p=params: make_grid.make(p), Xtr, ytr, wtr)
+            print(name, params, round(mean, 4), "+/-", round(std, 4))
+            if best is None or mean > best[0]:
+                best = (mean, std, params)
+        return best
+
+    class Grid:
+        def __init__(self, make, grids):
+            self.make, self.grids = make, grids
+        def __iter__(self):
+            keys = list(self.grids)
+            for vals in itertools.product(*[self.grids[k] for k in keys]):
+                yield dict(zip(keys, vals))
+
+    xgb_grid = Grid(lambda p: XGBClassifier(
+        n_estimators=600, learning_rate=0.05, subsample=0.9,
+        colsample_bytree=0.9, eval_metric="logloss", random_state=RNG, **p),
+        {"max_depth": [3, 4, 5], "reg_lambda": [1.0, 3.0],
+         "min_child_weight": [1, 5]})
+    cache_path = ROOT / "results" / "tuning_cache.json"
+    cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
+    if "xgboost" in cache:
+        xgb_best = (cache["xgboost"]["cv_auc_mean"], cache["xgboost"]["cv_auc_std"],
+                    cache["xgboost"]["params"])
+        print("xgboost (cached tuning)", xgb_best)
+    else:
+        xgb_best = tune(xgb_grid, "xgboost")
+
+    from lightgbm import LGBMClassifier
+    lgb_grid = Grid(lambda p: LGBMClassifier(
+        n_estimators=600, learning_rate=0.05, subsample=0.9,
+        colsample_bytree=0.9, random_state=RNG, verbose=-1, **p),
+        {"num_leaves": [15, 31], "reg_lambda": [1.0, 5.0]})
+    if "lightgbm" in cache:
+        lgb_best = (cache["lightgbm"]["cv_auc_mean"], cache["lightgbm"]["cv_auc_std"],
+                    cache["lightgbm"]["params"])
+        print("lightgbm (cached tuning)", lgb_best)
+    else:
+        lgb_best = tune(lgb_grid, "lightgbm")
+
+    from catboost import CatBoostClassifier
+    cat_grid = Grid(lambda p: CatBoostClassifier(
+        iterations=600, learning_rate=0.05, random_seed=RNG, verbose=0, **p),
+        {"depth": [4, 6], "l2_leaf_reg": [3.0, 8.0]})
+    if "catboost" in cache:
+        cat_best = (cache["catboost"]["cv_auc_mean"], cache["catboost"]["cv_auc_std"],
+                    cache["catboost"]["params"])
+        print("catboost (cached tuning)", cat_best)
+    else:
+        cat_best = tune(cat_grid, "catboost")
+    cache_path.parent.mkdir(exist_ok=True)
+    cache_path.write_text(json.dumps({
+        "xgboost": {"cv_auc_mean": xgb_best[0], "cv_auc_std": xgb_best[1], "params": xgb_best[2]},
+        "lightgbm": {"cv_auc_mean": lgb_best[0], "cv_auc_std": lgb_best[1], "params": lgb_best[2]},
+        "catboost": {"cv_auc_mean": cat_best[0], "cv_auc_std": cat_best[1], "params": cat_best[2]},
+    }, indent=2))
+
+    def make_lr():
+        return make_pipeline(StandardScaler(),
+                             LogisticRegression(C=0.5, max_iter=2000,
+                                                class_weight="balanced"))
+
+    candidates = {
+        "logistic_regression": (make_lr, None),
+        "xgboost_tuned": (lambda: xgb_grid.make(xgb_best[2]), xgb_best),
+        "lightgbm_tuned": (lambda: lgb_grid.make(lgb_best[2]), lgb_best),
+        "catboost_tuned": (lambda: cat_grid.make(cat_best[2]), cat_best),
+        "hist_gradient_boosting": (lambda: HistGradientBoostingClassifier(
+            max_iter=400, learning_rate=0.05, max_depth=4,
+            l2_regularization=1.0, random_state=RNG), None),
+        "mlp_early_stopping": (lambda: make_pipeline(
+            StandardScaler(),
+            MLPClassifier(hidden_layer_sizes=(64, 32), alpha=0.05,
+                          early_stopping=True, max_iter=300,
+                          random_state=RNG)), None),
+        "extra_trees": (lambda: ExtraTreesClassifier(
+            n_estimators=500, min_samples_leaf=3, class_weight="balanced",
+            random_state=RNG, n_jobs=-1), None),
     }
 
-    xgb_final, lr_final = fit_blend(both)
-    audit = generate_synthetic(50000, seed=777)
-    clf_block = {
-        "selected": "Soft-voting ensemble: 0.5 * tuned XGBoost "
-                    "(depth2, 600 trees, lr 0.03, interaction features) + "
-                    "0.5 * regularized Logistic Regression",
-        "decision_threshold_from_validation": thr,
-        "balance_floors": {"balanced_accuracy": BAL_FLOOR,
-                           "recall_incomplete": REC_FLOOR,
-                           "f1_macro": F1_FLOOR},
-        "candidates_validation": val_results,
-        "ensemble_validation": val_blend,
-        "cv5_oof_train_plus_val": cv_summary,
-        "oof_metrics": clf_metrics(yboth, oof, thr),
-        "train_plus_val_fit": clf_metrics(
-            yboth, blend_proba(xgb_final, lr_final, both), thr),
-        "test": clf_metrics(yte, blend_proba(xgb_final, lr_final, test), thr),
-        "audit_50000_seed777": clf_metrics(
-            audit[CLASS_TARGET].values,
-            blend_proba(xgb_final, lr_final, audit), thr),
-        "majority_baseline_test_accuracy": round(
-            float(max(yte.mean(), 1 - yte.mean())), 4),
-        "previous_published_model_test": {
-            "model": "Logistic Regression power-0.75 balanced, Platt-calibrated",
-            "accuracy": 0.6922, "balanced_accuracy": 0.6823,
-            "f1_macro": 0.6753, "recall_incomplete": 0.6472,
-            "roc_auc": 0.7488},
+    results, val_probs = {}, {}
+    for name, (make, cvinfo) in candidates.items():
+        if cvinfo is None:
+            mean, std = cv_auc(make, Xtr, ytr, wtr)
+        else:
+            mean, std = cvinfo[0], cvinfo[1]
+        model = make()
+        try:
+            model.fit(Xtr, ytr, sample_weight=wtr)
+        except (TypeError, ValueError):
+            model.fit(Xtr, ytr)
+        p_va = model.predict_proba(Xva)[:, 1]
+        thr, m = pick_threshold(yva, p_va)
+        val_probs[name] = p_va
+        results[name] = {"cv_auc_mean": round(mean, 4), "cv_auc_std": round(std, 4),
+                         "val_threshold": thr, "val": m}
+        print(name, "CV AUC", round(mean, 4), "val", m)
+
+    # soft-voting ensembles on validation probabilities
+    blends = {
+        "blend_xgb_lr_50_50": 0.5 * val_probs["xgboost_tuned"]
+                              + 0.5 * val_probs["logistic_regression"],
+        "blend_xgb_lgb_cat": (val_probs["xgboost_tuned"]
+                              + val_probs["lightgbm_tuned"]
+                              + val_probs["catboost_tuned"]) / 3,
+        "ensemble_mlp_xgb_lr": (val_probs["mlp_early_stopping"]
+                                + val_probs["xgboost_tuned"]
+                                + val_probs["logistic_regression"]) / 3,
+        "blend_all_gbdt_lr": (val_probs["xgboost_tuned"]
+                              + val_probs["lightgbm_tuned"]
+                              + val_probs["catboost_tuned"]
+                              + val_probs["logistic_regression"]) / 4,
     }
+    for name, p_va in blends.items():
+        thr, m = pick_threshold(yva, p_va)
+        results[name] = {"val_threshold": thr, "val": m}
+        print(name, "val", m)
 
-    reg_results, reg_fitted = {}, {}
-    for name, est in regressor_candidates():
-        m = copy.deepcopy(est)
-        m.fit(engineer(train)[BASE_FEATURES], train[REG_TARGET].values)
-        pred = np.maximum(0, m.predict(engineer(val)[BASE_FEATURES]))
-        reg_results[name] = {"validation_mae_min": round(
-            float(mean_absolute_error(val[REG_TARGET], pred)), 3)}
-        reg_fitted[name] = m
-        print(name, reg_results[name])
-    selected_reg = min(reg_results,
-                       key=lambda k: reg_results[k]["validation_mae_min"])
-    val_pred = np.maximum(
-        0, reg_fitted[selected_reg].predict(engineer(val)[BASE_FEATURES]))
-    half_width = float(np.quantile(
-        np.abs(val[REG_TARGET].values - val_pred), 0.80))
-    final_reg = dict(regressor_candidates())[selected_reg]
-    final_reg.fit(engineer(both)[BASE_FEATURES], both[REG_TARGET].values)
-    lat_pred = np.maximum(0, final_reg.predict(engineer(test)[BASE_FEATURES]))
-    coverage = float(np.mean(
-        np.abs(test[REG_TARGET].values - lat_pred) <= half_width))
+    # winner: best-calibrated probabilities (lowest validation Brier) among
+    # JSON-exportable candidates with balanced accuracy >= 0.82, so the
+    # shipped risk percentages are trustworthy, not just the ranking
+    shippable = [k for k in ["logistic_regression", "xgboost_tuned",
+                             "mlp_early_stopping", "blend_xgb_lr_50_50",
+                             "ensemble_mlp_xgb_lr"]
+                 if results[k]["val"]["balanced_accuracy"] >= 0.82]
+    winner = min(shippable, key=lambda k: results[k]["val"]["brier"])
+    thr = results[winner]["val_threshold"]
+    print("WINNER", winner, "threshold", thr)
 
-    metrics = {
-        "data": {"rows": int(len(data)), "synthetic": True,
-                 "complete_rate": round(float(data[CLASS_TARGET].mean()), 4),
-                 "split": "stratified 70/15/15 train/validation/test, seed 42; "
-                          "winner refit on train+validation, test used once; "
-                          "50k audit seed 777 not used for selection"},
-        "classification": clf_block,
-        "regression": {
-            "candidates": reg_results,
-            "selected": selected_reg,
-            "test": {
-                "mae_min": round(float(mean_absolute_error(
-                    test[REG_TARGET], lat_pred)), 3),
-                "rmse_min": round(float(np.sqrt(mean_squared_error(
-                    test[REG_TARGET], lat_pred))), 3),
-                "r2": round(float(r2_score(test[REG_TARGET], lat_pred)), 4)},
-            "median_baseline_test_mae_min": round(float(mean_absolute_error(
-                test[REG_TARGET],
-                np.full(len(test), both[REG_TARGET].median()))), 3)},
-        "lateness_interval_80pct": {
-            "half_width_min": round(half_width, 2),
-            "test_coverage": round(coverage, 4)},
-        "note": "Synthetic data: metrics measure learning the simulation, not "
-                "real company performance. The simulator's unobserved noise "
-                "caps raw accuracy around ~0.71 even for a majority-leaning "
-                "model (which catches only ~44% of incomplete handovers); "
-                "0.724 was a small-test artifact. This ensemble raises raw "
-                "accuracy over the previous logistic-only model while keeping "
-                "balanced accuracy / macro-F1 essentially unchanged.",
+    # ---- refit winner on train+validation
+    Xtv = np.vstack([Xtr, Xva]); ytv = np.concatenate([ytr, yva])
+    wtv = class_weights(ytv)
+    lr = make_lr(); lr.fit(Xtv, ytv)
+    xgb = xgb_grid.make(xgb_best[2]); xgb.fit(Xtv, ytv, sample_weight=wtv)
+    mlp = candidates["mlp_early_stopping"][0](); mlp.fit(Xtv, ytv)
+
+    def winner_probs(X):
+        if winner == "logistic_regression":
+            return lr.predict_proba(X)[:, 1]
+        if winner == "xgboost_tuned":
+            return xgb.predict_proba(X)[:, 1]
+        if winner == "mlp_early_stopping":
+            return mlp.predict_proba(X)[:, 1]
+        if winner == "ensemble_mlp_xgb_lr":
+            return (mlp.predict_proba(X)[:, 1] + xgb.predict_proba(X)[:, 1]
+                    + lr.predict_proba(X)[:, 1]) / 3.0
+        return 0.5 * xgb.predict_proba(X)[:, 1] + 0.5 * lr.predict_proba(X)[:, 1]
+
+    # CV of the shipped configuration (accuracy/balanced/AUC stability)
+    skf = StratifiedKFold(5, shuffle=True, random_state=RNG)
+    cv_rows = []
+    for tr_idx, va_idx in skf.split(Xtv, ytv):
+        lr_c = make_lr(); lr_c.fit(Xtv[tr_idx], ytv[tr_idx])
+        xgb_c = xgb_grid.make(xgb_best[2])
+        xgb_c.fit(Xtv[tr_idx], ytv[tr_idx], sample_weight=wtv[tr_idx])
+        if winner == "logistic_regression":
+            p = lr_c.predict_proba(Xtv[va_idx])[:, 1]
+        elif winner == "xgboost_tuned":
+            p = xgb_c.predict_proba(Xtv[va_idx])[:, 1]
+        elif winner in ("mlp_early_stopping", "ensemble_mlp_xgb_lr"):
+            mlp_c = candidates["mlp_early_stopping"][0]()
+            mlp_c.fit(Xtv[tr_idx], ytv[tr_idx])
+            if winner == "mlp_early_stopping":
+                p = mlp_c.predict_proba(Xtv[va_idx])[:, 1]
+            else:
+                p = (mlp_c.predict_proba(Xtv[va_idx])[:, 1]
+                     + xgb_c.predict_proba(Xtv[va_idx])[:, 1]
+                     + lr_c.predict_proba(Xtv[va_idx])[:, 1]) / 3.0
+        else:
+            p = 0.5 * xgb_c.predict_proba(Xtv[va_idx])[:, 1] \
+                + 0.5 * lr_c.predict_proba(Xtv[va_idx])[:, 1]
+        cv_rows.append(metrics(ytv[va_idx], p, thr))
+    cv_summary = {k: {"mean": round(float(np.mean([r[k] for r in cv_rows])), 4),
+                      "std": round(float(np.std([r[k] for r in cv_rows])), 4)}
+                  for k in ["accuracy", "balanced_accuracy", "macro_f1", "roc_auc"]}
+
+    final = {
+        "winner": winner, "threshold": thr,
+        "train_val_fit": metrics(ytv, winner_probs(Xtv), thr),
+        "validation_pre_refit": results[winner]["val"],
+        "cv_5fold": cv_summary,
+        "test": metrics(yte, winner_probs(Xte), thr),
+        "audit_50k": metrics(yau, winner_probs(Xau), thr),
+        "majority_baseline_test_accuracy": round(float(max(yte.mean(), 1 - yte.mean())), 4),
+        "complete_rate": round(float(df[CLASS_TARGET].mean()), 4),
     }
-    (ROOT / "results").mkdir(exist_ok=True)
-    (ROOT / "results" / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    print(json.dumps(final, indent=2))
 
+    # ---- lateness regressor
+    reg_candidates = {
+        "huber": make_pipeline(StandardScaler(), HuberRegressor(alpha=0.1, max_iter=500)),
+        "xgboost": XGBRegressor(n_estimators=500, max_depth=4, learning_rate=0.05,
+                                subsample=0.9, colsample_bytree=0.9,
+                                reg_lambda=2.0, random_state=RNG),
+    }
+    from lightgbm import LGBMRegressor
+    reg_candidates["lightgbm"] = LGBMRegressor(
+        n_estimators=500, learning_rate=0.05, num_leaves=31, reg_lambda=2.0,
+        random_state=RNG, verbose=-1)
+    reg_val = {}
+    for name, model in reg_candidates.items():
+        model.fit(Xtr, rtr)
+        reg_val[name] = round(float(mean_absolute_error(
+            rva, np.maximum(0, model.predict(Xva)))), 4)
+        print("regressor", name, "val MAE", reg_val[name])
+    reg_winner = min([k for k in reg_val if k in ("huber", "xgboost")],
+                     key=lambda k: reg_val[k])  # JSON-exportable only
+    print("REG WINNER (shippable)", reg_winner, reg_val)
+    rtv = np.concatenate([rtr, rva])
+    if reg_winner == "huber":
+        reg = make_pipeline(StandardScaler(), HuberRegressor(alpha=0.1, max_iter=500))
+    else:
+        reg = XGBRegressor(n_estimators=500, max_depth=4, learning_rate=0.05,
+                           subsample=0.9, colsample_bytree=0.9,
+                           reg_lambda=2.0, random_state=RNG)
+    reg.fit(Xtv, rtv)
+    # conformal half-width from validation residuals of a train-only fit
+    reg_tmp = (make_pipeline(StandardScaler(), HuberRegressor(alpha=0.1, max_iter=500))
+               if reg_winner == "huber" else
+               XGBRegressor(n_estimators=500, max_depth=4, learning_rate=0.05,
+                            subsample=0.9, colsample_bytree=0.9,
+                            reg_lambda=2.0, random_state=RNG))
+    reg_tmp.fit(Xtr, rtr)
+    resid = np.abs(rva - np.maximum(0, reg_tmp.predict(Xva)))
+    half = float(np.quantile(resid, 0.80))
+    reg_final = {
+        "winner": reg_winner, "val_mae_by_model": reg_val,
+        "test_mae": round(float(mean_absolute_error(
+            rte, np.maximum(0, reg.predict(Xte)))), 4),
+        "audit_mae": round(float(mean_absolute_error(
+            rau, np.maximum(0, reg.predict(Xau)))), 4),
+        "median_baseline_test_mae": round(float(mean_absolute_error(
+            rte, np.full_like(rte, np.median(rtv), dtype=float))), 4),
+        "interval_half_width_min": round(half, 2),
+        "test_interval_coverage": round(float(np.mean(
+            np.abs(rte - np.maximum(0, reg.predict(Xte))) <= half)), 4),
+    }
+    print(json.dumps(reg_final, indent=2))
+
+    # ---- export plain JSON
     (ROOT / "models").mkdir(exist_ok=True)
-    xgb_final.save_model(str(ROOT / "models" / "classifier_xgboost.json"))
-    scaler = lr_final.named_steps["standardscaler"]
-    lr = lr_final.named_steps["logisticregression"]
-    reg_scaler = final_reg.named_steps["standardscaler"]
-    reg = final_reg.steps[-1][1]
-    spec = {
-        "feature_names": list(engineer(both).columns),
-        "classifier": {
-            "type": "xgboost_logistic_blend",
-            "file": "classifier_xgboost.json",
-            "xgboost_weight": BLEND_XGB_WEIGHT,
-            "decision_threshold": thr,
-            "logistic_feature_names": BASE_FEATURES,
-            "logistic": {
-                "scaler_mean": scaler.mean_.tolist(),
-                "scaler_scale": scaler.scale_.tolist(),
-                "coef": lr.coef_[0].tolist(),
-                "intercept": float(lr.intercept_[0])}},
-        "classifier_name": clf_block["selected"],
-        "regressor": {
-            "type": "linear",
-            "feature_names": BASE_FEATURES,
-            "scaler_mean": reg_scaler.mean_.tolist(),
-            "scaler_scale": reg_scaler.scale_.tolist(),
-            "coef": reg.coef_.tolist(),
-            "intercept": float(reg.intercept_)},
-        "regressor_name": selected_reg,
-        "interval_half_width_min": round(half_width, 3),
-    }
-    (ROOT / "models" / "model.json").write_text(json.dumps(spec))
-    print(json.dumps(metrics, indent=2))
+    scaler, lr_model = lr.steps[0][1], lr.steps[1][1]
+    lr_spec = {"scaler_mean": scaler.mean_.tolist(),
+               "scaler_scale": scaler.scale_.tolist(),
+               "coef": lr_model.coef_[0].tolist(),
+               "intercept": float(lr_model.intercept_[0])}
+    if winner == "logistic_regression":
+        clf_spec = {"type": "logistic", **lr_spec}
+    elif winner == "mlp_early_stopping":
+        ms, mm = mlp.steps[0][1], mlp.steps[1][1]
+        clf_spec = {"type": "mlp",
+                    "scaler_mean": ms.mean_.tolist(),
+                    "scaler_scale": ms.scale_.tolist(),
+                    "layers": [{"weights": w.tolist(), "bias": b.tolist()}
+                               for w, b in zip(mm.coefs_, mm.intercepts_)]}
+    else:
+        xgb.save_model(str(ROOT / "models" / "classifier_xgboost.json"))
+        if winner == "xgboost_tuned":
+            clf_spec = {"type": "xgboost", "file": "classifier_xgboost.json"}
+        elif winner == "ensemble_mlp_xgb_lr":
+            ms, mm = mlp.steps[0][1], mlp.steps[1][1]
+            clf_spec = {"type": "ensemble_mlp_xgb_lr",
+                        "file": "classifier_xgboost.json",
+                        "logistic_feature_names": cols,
+                        "logistic": lr_spec,
+                        "mlp": {"scaler_mean": ms.mean_.tolist(),
+                                "scaler_scale": ms.scale_.tolist(),
+                                "layers": [{"weights": w.tolist(),
+                                            "bias": b.tolist()}
+                                           for w, b in zip(mm.coefs_,
+                                                           mm.intercepts_)]}}
+        else:
+            clf_spec = {"type": "xgboost_logistic_blend",
+                        "file": "classifier_xgboost.json",
+                        "xgboost_weight": 0.5,
+                        "logistic_feature_names": cols,
+                        "logistic": lr_spec}
+    if reg_winner == "huber":
+        rs, rm = reg.steps[0][1], reg.steps[1][1]
+        reg_spec = {"type": "linear", "feature_names": cols,
+                    "scaler_mean": rs.mean_.tolist(),
+                    "scaler_scale": rs.scale_.tolist(),
+                    "coef": rm.coef_.tolist(), "intercept": float(rm.intercept_)}
+    else:
+        reg.save_model(str(ROOT / "models" / "regressor_xgboost.json"))
+        reg_spec = {"type": "xgboost", "file": "regressor_xgboost.json"}
+    spec = {"version": "v4", "feature_names": cols, "threshold": thr,
+            "classifier": clf_spec, "regressor": reg_spec,
+            "interval_half_width_min": round(half, 2)}
+    (ROOT / "models" / "model.json").write_text(json.dumps(spec, indent=2))
+
+    (ROOT / "results").mkdir(exist_ok=True)
+    out = {"protocol": "40k synthetic v4, test 4500 once, audit 50k seed 2027, "
+                       "class weights, threshold on validation under balance floors",
+           "candidates_validation": results, "classifier": final,
+           "regressor": reg_final,
+           "xgboost_params": xgb_best[2], "lightgbm_params": lgb_best[2],
+           "catboost_params": cat_best[2]}
+    (ROOT / "results" / "metrics.json").write_text(json.dumps(out, indent=2))
+    print("saved models/model.json and results/metrics.json")
 
 
 if __name__ == "__main__":

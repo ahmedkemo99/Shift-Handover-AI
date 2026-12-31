@@ -2,127 +2,104 @@
 
 **Will this shift hand over cleanly — and how late might it start?**
 
-Shift Handover AI scores an upcoming shift (or a whole roster CSV) before it
-starts and returns:
+Shift Handover AI scores an upcoming shift (or a whole roster CSV) *before*
+it starts and returns:
 
-- the **probability of a complete handover** with a Low / Medium / High risk band,
-- the **expected lateness in minutes**, with a calibrated 80% prediction interval,
-- a concrete **recommended action** (assign a supervisor, add staff, send a
-  reminder, ask for early arrival) instead of just a number.
+- the probability of a complete handover, with a Low / Medium / High risk band
+- expected lateness in minutes, with an 80% prediction interval
+- a concrete recommended action (assign a supervisor, add staff to the
+  required level, prepare the checklist, escalate open faults, ...)
 
-![Score one shift](assets/shift_gui_text_v3.png)
-![Score a roster CSV](assets/shift_gui_file_v3.png)
+![Score one shift](assets/shift_gui_text_v4.png)
+![Score a roster CSV](assets/shift_gui_file_v4.png)
 
-## Honest scope — read this first
+## What's new in v4
 
-The training data in `data/shift_handover_synthetic.csv` is **synthetic**
-(30,000 generated shifts, 64.2% complete handovers, mean lateness 6.3 min).
-The original Colab notebook trained on a synthetic CSV uploaded from a project
-ZIP; that CSV was not stored in Drive, so the dataset here is regenerated
-with the documented, seeded generator in `shift_handover.py`
-(`generate_synthetic`), keeping the original 10-feature schema and the same
-noise level — the simulation was not made easier to inflate accuracy.
+The first versions only saw 10 roster fields, and every model — XGBoost,
+LightGBM, CatBoost, MLP, ensembles — hit the same ceiling (~0.695 accuracy):
+the fields simply did not contain enough signal. v4 develops the *project*,
+not just the model, adding the pre-shift signals a real operations team
+would actually have:
 
-So every metric below measures **how well the models learn the simulation**,
-not real company performance. The value of the project is the end-to-end
-system — imbalance handling, validation protocol, calibration, intervals,
-batch scoring, actions — which is ready to retrain on real roster/attendance
-records. Never use these scores to judge a real employee.
+- **Team history** — team average experience, team late rate (30d), and the
+  team's handover completion rate over the past 30 days
+- **Staffing vs required** — planned staff against required staff
+  (staffing ratio / shortfall)
+- **Fatigue** — overtime hours in the last 7 days, consecutive shifts worked
+- **Site state** — open equipment faults, pending tasks carried over,
+  scheduled handover overlap minutes, checklist prepared, certification
+- **Commute & environment** — commute distance, expected traffic delay,
+  weather severity
+- **Handover notes NLP** — the outgoing team's written notes, scored with a
+  transparent lexicon (negative / positive / urgent word counts and a notes
+  risk score)
 
-## Inputs (10 roster fields)
+Every feature is knowable **before** the shift starts. The notes text is
+generated from pre-shift conditions only — never from the outcome — so
+there is no label leakage.
 
-`shift_type` (0 morning 08:00 / 1 night 20:00), `day_of_week` (0 Mon – 6 Sun),
-`site_complexity` (1–5), `employee_experience_months`,
-`employee_avg_lateness_min_30d`, `employee_late_rate_30d`,
-`previous_shift_evacuation_delay_min`, `planned_staff_count`, `event_peak`,
-`supervisor_assigned`. Engineered features add lateness pressure,
-staff-per-complexity, weekend (Fri/Sat), night×peak, complexity interactions,
-unsupported-complex-site flags, plus interaction/derived features for the
-XGBoost ensemble member (experience×supervisor, lateness×night, cyclical
-day-of-week, an expected-lateness proxy, …).
+## Results (held-out test, 4,500 shifts)
 
-## Method — advanced models, imbalance and overfitting handled explicitly
+Shipped classifier: a soft-voting **ensemble of an MLP (early stopping),
+tuned XGBoost, and regularized logistic regression**, chosen for the
+best-calibrated probabilities (lowest validation Brier score) among
+candidates with balanced accuracy ≥ 0.82. Class weights handle the mild
+imbalance (58.6% complete); the decision threshold (0.44) was chosen on
+validation only, under balance floors.
 
-- Stratified **70/15/15 train/validation/test** split (seed 42) on 30,000
-  shifts. The winner is refit on train+validation and the test split
-  (4,500 shifts) is used **once**. A separate **50,000-shift audit**
-  (seed 777, same generator) was never used for selection.
-- **Candidates tuned by 5-fold CV AUC on the train split only**
-  (regularized/shallow configs, class-weight powers 0 and 0.75):
-  XGBoost, LightGBM, CatBoost, HistGradientBoosting, an MLP with weight
-  decay + early stopping, ExtraTrees, logistic regression — plus stacking
-  and soft-voting ensembles of them, compared on validation.
-- **Class imbalance (~64/36)** is handled with balanced sample weights where
-  they help, and — for the shipped ensemble — a **decision threshold chosen
-  on validation only** (0.595): maximize raw accuracy subject to balance
-  floors (balanced accuracy ≥ 0.675, incomplete-handover recall ≥ 0.60,
-  macro-F1 ≥ 0.67), so accuracy cannot be bought by ignoring the minority
-  class. The test set is never resampled; it keeps the natural prevalence.
-- **Winner: soft-voting ensemble** — 0.5 × tuned XGBoost (depth 2, 600
-  trees, lr 0.03, interaction features) + 0.5 × regularized logistic
-  regression. On validation, XGBoost alone reached accuracy 0.703,
-  LightGBM 0.699, CatBoost 0.700, stacking 0.698; the ensemble was the
-  most stable across validation, CV and the independent audit.
-- **Overfitting check (all numbers in `results/metrics.json`):**
-  train+validation fit accuracy 0.702 vs test 0.695 (gap 0.006);
-  5-fold OOF CV accuracy **0.698 ± 0.005**, balanced accuracy
-  0.678 ± 0.007, ROC-AUC 0.748 ± 0.007 — no meaningful gap, stable folds.
-- Lateness: Huber regression beat MAE-loss XGBoost/LightGBM/CatBoost on
-  validation, so Huber stayed. Interval: **conformal half-width** from
-  validation residuals, so the nominal 80% interval covers ~80% on test.
-- Models export as **plain JSON** (XGBoost JSON + logistic coefficients),
-  no pickle.
+| Metric | v3 (10 fields) | **v4 (richer features)** |
+|---|---|---|
+| Accuracy | 0.695 | **0.819** |
+| Balanced accuracy | 0.681 | **0.807** |
+| Macro-F1 | 0.676 | **0.811** |
+| Recall, incomplete handovers | 0.630 | **0.739** |
+| ROC-AUC | 0.748 | **0.903** |
+| Lateness MAE | 3.07 min | **2.98 min** (median baseline 4.28) |
 
-## Results (held-out test, 4,500 synthetic shifts; threshold 0.595 from validation)
+Majority-class baseline accuracy is 0.586, so the model adds ~23 points,
+not ~5. The 80% lateness interval covers 79.9% of the test set.
 
-| Task | Selected model | Test result | Baseline / previous |
-|---|---|---|---|
-| Handover complete? | XGBoost + Logistic Regression soft-voting ensemble | Accuracy **0.695**, Balanced Accuracy **0.681**, Macro-F1 **0.676**, ROC-AUC **0.748** | Majority 0.642; previous logistic-only Accuracy 0.692, Balanced 0.682, Macro-F1 0.675 |
-| Independent audit (50,000 shifts, seed 777) | same ensemble | Accuracy **0.699**, Balanced Accuracy **0.678**, Macro-F1 **0.675** | previous model on same audit: Accuracy 0.696, Balanced 0.680, Macro-F1 0.674 |
-| Lateness minutes | Huber regression | MAE **3.07 min**, RMSE 4.65, R² 0.29 | Median MAE 4.06 min (−24%) |
-| 80% lateness interval | Conformal ±4.5 min | Coverage **80.2%** | — |
+**No overfitting:** train+validation fit 0.836 accuracy, 5-fold CV
+0.825 ± 0.003, validation 0.834, held-out test 0.819, and an independent
+50,000-shift audit from a different simulator seed: **0.825 accuracy,
+0.816 balanced accuracy**. Train/test gap is 1.7 points.
 
-Confusion matrix (rows = actual incomplete/complete):
-`[[1016, 597], [774, 2113]]` — incomplete-handover recall **0.630**,
-complete recall 0.732. Honest trade-off vs the previous logistic-only model:
-raw accuracy and macro-F1 went up, balanced accuracy is essentially
-unchanged (−0.001), and minority recall traded ~2 points (0.647 → 0.630) —
-still far above the ~0.44 of a majority-leaning recipe.
+Candidates compared on validation (all tuned by 5-fold CV where relevant):
+logistic regression 0.834 acc, CatBoost 0.833, MLP 0.834, XGBoost 0.829,
+LightGBM 0.828, HistGradientBoosting 0.828, ExtraTrees 0.808, and
+soft-voting ensembles; the shipped MLP + XGBoost + logistic ensemble had
+the best Brier score (0.117) with 0.834 validation accuracy. Full numbers
+in [`results/metrics.json`](results/metrics.json).
 
-### Why not 0.724+ raw accuracy? The ceiling is real.
+## Honest scope
 
-An earlier version reported Accuracy 0.724 — on a 1,000-shift test split.
-On large independent test sets that recipe scores ~0.71 and catches only
-~44% of incomplete handovers (balanced accuracy ~0.65). The simulator
-contains unobserved noise, so even the Bayes-optimal classifier caps out
-around 0.74, and a model seeing only the 10 roster fields tops out around
-~0.71 raw accuracy — and only by sacrificing the minority class. Every
-advanced model tried here (XGBoost, LightGBM, CatBoost, MLP, stacking)
-landed at the same ROC-AUC ceiling (~0.748); the ensemble squeezes the
-best honest accuracy out of that ceiling without collapsing balance or
-overfitting. Chasing a higher headline number would mean either ignoring
-the minority class or making the simulation easier — both dishonest.
+The training data is **synthetic**, generated by the documented, seeded
+simulator in `shift_handover.py` (40,000 shifts). No real roster data was
+available, so these metrics measure how well the models learn the richer
+simulation — not real company performance. The system is built to retrain
+on real roster, attendance, maintenance and notes records; do that before
+any operational use, and never use these scores to judge a real employee.
 
 ## Run it
 
 ```bash
 pip install -r requirements.txt
-python train.py        # retrains, rewrites models/ and results/metrics.json
-python app.py          # Gradio demo: one shift by form, or a roster CSV
+python app.py          # Gradio demo: one shift by form, roster by CSV
+python train.py        # retrain + rewrite models/ and results/metrics.json
 python -m pytest tests/ -q
 ```
 
-Try `data/sample_upcoming_shifts.csv` (12 shifts) in the roster tab: 5 come
-back high risk, 1 medium, average completion probability 54%, average
-expected lateness 8.1 min — sorted riskiest-first so a supervisor can fix
-staffing before the shift, not after a failed handover. The risky night
-shift in the screenshot scores 5% completion chance and 16.9 min expected
-lateness (80% interval 12–21 min).
+Try `data/sample_upcoming_shifts.csv` in the roster tab: 12 shifts scored
+riskiest-first (6 high risk, 2 medium, average completion chance 47%).
+
+Models are exported as plain JSON (`models/model.json` +
+`models/classifier_xgboost.json`) — no pickle/joblib.
 
 ## Layout
 
-- `Shift_Handover_AI.ipynb` — cleaned notebook (reads `data/…csv`, no Colab upload)
-- `shift_handover.py` — generator, validation, feature engineering, JSON-model prediction, exact lateness/pay calculator
-- `train.py` — candidate comparison, ensemble, threshold selection, conformal interval, metrics
-- `app.py` — Gradio demo (manual form + roster CSV tabs)
-- `models/model.json` + `models/classifier_xgboost.json`, `results/metrics.json`, `tests/`, `assets/`
+- `shift_handover.py` — simulator, notes NLP, feature engineering, model
+- `train.py` — tuning, candidate comparison, threshold, export
+- `app.py` — Gradio demo (form + roster CSV)
+- `Shift_Handover_AI.ipynb` — walkthrough notebook
+- `data/` — sample roster (the 40,000-row synthetic training set is regenerated by `python train.py` / `generate_synthetic(40000, seed=42)`)
+- `tests/` — 8 tests

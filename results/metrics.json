@@ -1,0 +1,233 @@
+{
+  "data": {
+    "rows": 30000,
+    "synthetic": true,
+    "complete_rate": 0.6416,
+    "mean_lateness_min": 6.25,
+    "split": "stratified 70/15/15 train/validation/test, seed 42; winner refit on train+validation, test used once"
+  },
+  "classification": {
+    "selection_rule": "highest validation macro-F1 among candidates with validation accuracy >= 0.69 (accuracy floor), tie-break balanced accuracy",
+    "validation": {
+      "Logistic Regression (unweighted)": {
+        "accuracy": 0.7049,
+        "balanced_accuracy": 0.6437,
+        "f1_macro": 0.6493,
+        "f1_complete": 0.7889,
+        "recall_complete": 0.8597,
+        "recall_incomplete": 0.4278,
+        "roc_auc": 0.7475,
+        "confusion_matrix": [
+          [
+            690,
+            923
+          ],
+          [
+            405,
+            2482
+          ]
+        ]
+      },
+      "Logistic Regression (balanced)": {
+        "accuracy": 0.6862,
+        "balanced_accuracy": 0.6879,
+        "f1_macro": 0.6746,
+        "f1_complete": 0.7361,
+        "recall_complete": 0.682,
+        "recall_incomplete": 0.6937,
+        "roc_auc": 0.7475,
+        "confusion_matrix": [
+          [
+            1119,
+            494
+          ],
+          [
+            918,
+            1969
+          ]
+        ]
+      },
+      "Logistic Regression (sqrt-balanced)": {
+        "accuracy": 0.6947,
+        "balanced_accuracy": 0.6637,
+        "f1_macro": 0.6651,
+        "f1_complete": 0.7646,
+        "recall_complete": 0.7731,
+        "recall_incomplete": 0.5542,
+        "roc_auc": 0.7475,
+        "confusion_matrix": [
+          [
+            894,
+            719
+          ],
+          [
+            655,
+            2232
+          ]
+        ]
+      },
+      "Logistic Regression (power-0.75 balanced, calibrated)": {
+        "accuracy": 0.694,
+        "balanced_accuracy": 0.6792,
+        "f1_macro": 0.6745,
+        "f1_complete": 0.7542,
+        "recall_complete": 0.7316,
+        "recall_incomplete": 0.6268,
+        "roc_auc": 0.7475,
+        "confusion_matrix": [
+          [
+            1011,
+            602
+          ],
+          [
+            775,
+            2112
+          ]
+        ]
+      },
+      "Logistic Regression (sqrt-balanced, calibrated)": {
+        "accuracy": 0.6951,
+        "balanced_accuracy": 0.6642,
+        "f1_macro": 0.6655,
+        "f1_complete": 0.765,
+        "recall_complete": 0.7735,
+        "recall_incomplete": 0.5549,
+        "roc_auc": 0.7475,
+        "confusion_matrix": [
+          [
+            895,
+            718
+          ],
+          [
+            654,
+            2233
+          ]
+        ]
+      },
+      "XGBoost depth2 (balanced)": {
+        "accuracy": 0.6807,
+        "balanced_accuracy": 0.68,
+        "f1_macro": 0.6681,
+        "f1_complete": 0.7328,
+        "recall_complete": 0.6824,
+        "recall_incomplete": 0.6776,
+        "roc_auc": 0.7446,
+        "confusion_matrix": [
+          [
+            1093,
+            520
+          ],
+          [
+            917,
+            1970
+          ]
+        ]
+      },
+      "XGBoost depth2 (sqrt-balanced)": {
+        "accuracy": 0.6949,
+        "balanced_accuracy": 0.6634,
+        "f1_macro": 0.665,
+        "f1_complete": 0.7651,
+        "recall_complete": 0.7745,
+        "recall_incomplete": 0.5524,
+        "roc_auc": 0.7445,
+        "confusion_matrix": [
+          [
+            891,
+            722
+          ],
+          [
+            651,
+            2236
+          ]
+        ]
+      },
+      "MLP 64-32 alpha=1 (unweighted)": {
+        "accuracy": 0.702,
+        "balanced_accuracy": 0.6381,
+        "f1_macro": 0.643,
+        "f1_complete": 0.7881,
+        "recall_complete": 0.8639,
+        "recall_incomplete": 0.4123,
+        "roc_auc": 0.7439,
+        "confusion_matrix": [
+          [
+            665,
+            948
+          ],
+          [
+            393,
+            2494
+          ]
+        ]
+      }
+    },
+    "selected": "Logistic Regression (power-0.75 balanced, calibrated)",
+    "train_plus_val": {
+      "accuracy": 0.6936,
+      "balanced_accuracy": 0.6786,
+      "f1_macro": 0.6741,
+      "f1_complete": 0.754,
+      "recall_complete": 0.7317,
+      "recall_incomplete": 0.6256,
+      "roc_auc": 0.7495,
+      "confusion_matrix": [
+        [
+          5718,
+          3422
+        ],
+        [
+          4390,
+          11970
+        ]
+      ]
+    },
+    "cv5_balanced_accuracy_mean": 0.678,
+    "cv5_balanced_accuracy_std": 0.0049,
+    "test": {
+      "accuracy": 0.6922,
+      "balanced_accuracy": 0.6823,
+      "f1_macro": 0.6753,
+      "f1_complete": 0.7494,
+      "recall_complete": 0.7174,
+      "recall_incomplete": 0.6472,
+      "roc_auc": 0.7488,
+      "confusion_matrix": [
+        [
+          1044,
+          569
+        ],
+        [
+          816,
+          2071
+        ]
+      ]
+    },
+    "majority_baseline_test_accuracy": 0.6416
+  },
+  "regression": {
+    "validation": {
+      "Ridge": {
+        "mae_min": 3.232
+      },
+      "Huber": {
+        "mae_min": 3.152
+      },
+      "XGBoostRegressor depth3": {
+        "mae_min": 3.262
+      }
+    },
+    "selected": "Huber",
+    "test": {
+      "mae_min": 3.069,
+      "rmse_min": 4.647,
+      "r2": 0.2922
+    },
+    "median_baseline_test_mae_min": 4.061
+  },
+  "lateness_interval_80pct": {
+    "half_width_min": 4.45,
+    "test_coverage": 0.8018
+  },
+  "note": "Synthetic data: metrics measure learning the simulation, not real company performance. Raw accuracy has a hard ceiling here (unobserved noise in the simulator); balanced accuracy / macro-F1 / minority recall are the honest headline metrics under class imbalance."
+}

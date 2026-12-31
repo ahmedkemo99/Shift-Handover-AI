@@ -1,0 +1,13 @@
+shift_id,site,shift_type,day_of_week,site_complexity,employee_experience_months,employee_avg_lateness_min_30d,employee_late_rate_30d,previous_shift_evacuation_delay_min,planned_staff_count,event_peak,supervisor_assigned
+S-101,Hall A,0,0,2,48,1.5,0.03,4,6,0,1
+S-102,Hall A,0,1,3,24,3.0,0.08,8,5,0,1
+S-103,Hall B,1,4,4,8,11.0,0.35,22,2,1,0
+S-104,Hall B,0,2,3,36,2.0,0.05,6,5,0,1
+S-105,Hall C,1,5,5,5,13.0,0.42,28,2,1,0
+S-106,Hall A,1,3,3,18,5.5,0.15,12,4,0,1
+S-107,Hall A,1,4,4,12,8.0,0.25,16,3,1,0
+S-108,Hall B,0,6,2,60,1.0,0.02,3,7,0,1
+S-109,Hall C,1,5,5,6,12.5,0.40,30,2,1,0
+S-110,Hall B,0,1,4,30,4.0,0.10,10,4,0,1
+S-111,Hall B,1,4,4,10,9.0,0.30,18,3,1,0
+S-112,Hall A,0,2,1,42,2.5,0.06,5,6,0,1
